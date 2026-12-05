@@ -3,7 +3,7 @@ import { DocxPackage, verifyDocxIntegrity } from "../src/docx/package.js";
 import { buildDocumentModel, contentFingerprint } from "../src/docx/model.js";
 import { analyzeDocument } from "../src/apa/analysis.js";
 import { runEngine } from "../src/apa/engine.js";
-import { assertContentPreserved } from "../src/pipeline.js";
+import { assertContentPreserved, prepareFormatterStructure } from "../src/pipeline.js";
 import { defaultSettings } from "../src/apa/requirements.js";
 import { buildDocx, malformedStudentPaper } from "./util/docx_builder.js";
 import { TWIPS_PER_INCH } from "../src/apa/types.js";
@@ -21,6 +21,39 @@ async function formatDocument(buf: Buffer, settings = defaultSettings()) {
 }
 
 describe("golden document formatting", () => {
+  it("restores pasted prose paragraphs around an abstract without affecting deliberate short line breaks", async () => {
+    const title = "Managing Organizational Contradictions";
+    const abstract = "This abstract summarizes the research on organizational practices and competing goals. ".repeat(5).trim();
+    const first = "This paragraph explains how team members compare their priorities when managing two competing organizational goals. ".repeat(4).trim();
+    const second = "This paragraph describes how team members maintain their judgment while comparing the outcomes of alternative approaches. ".repeat(4).trim();
+    const pkg = await DocxPackage.load(await buildDocx({ paragraphs: [
+      { text: title, align: "center", bold: true },
+      { text: "Author Name", align: "center" },
+      { pageBreakAfter: true },
+      { text: title, align: "center", bold: true },
+      { text: "Abstract", style: "Heading2" },
+      { rawXml: `<w:p><w:pPr><w:ind w:firstLine="720"/></w:pPr><w:r><w:t>${abstract}</w:t><w:br/><w:t>Introduction</w:t><w:br/><w:t>${first}</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:br/><w:t>${second}</w:t></w:r></w:p>` },
+      { rawXml: "<w:p><w:r><w:t>First short line.</w:t><w:br/><w:t>Second short line.</w:t></w:r></w:p>" },
+      { text: "References", pageBreakBefore: true },
+      { text: "Smith, A. (2021). Sample reference. Sample Journal, 5, 1–8." },
+    ] }));
+    const prepared = await prepareFormatterStructure(await buildDocumentModel(pkg));
+    const run = await runEngine(prepared.model, { ...defaultSettings(), fixCitationMechanics: false }, {
+      fix: true, analysis: prepared.analysis,
+    });
+    const result = await buildDocumentModel(await DocxPackage.load(await pkg.save()));
+    assertContentPreserved(prepared.beforeFp, contentFingerprint(result), [...prepared.changes, ...run.changes]);
+    const find = (text: string) => result.paragraphs.find((p) => p.text === text)!;
+    expect(find(abstract).props.firstLineIndent ?? 0).toBe(0);
+    expect(find("Abstract").props.alignment).toBe("center");
+    expect(find("Introduction").props.firstLineIndent ?? 0).toBe(0);
+    expect(find(first).props.firstLineIndent).toBe(720);
+    expect(find(second).props.firstLineIndent).toBe(720);
+    expect(find(second).runProps.italic).toBe(true);
+    expect(descendantsW(find("First short line. Second short line.").el, "br")).toHaveLength(1);
+    expect(result.paragraphs.find((p) => p.text.startsWith("Smith")).props.hangingIndent).toBe(720);
+  });
+
   it("handles a generated body title and mixed-alignment headings using the same Word style", async () => {
     const spec = malformedStudentPaper();
     spec.paragraphs.splice(6, 4,

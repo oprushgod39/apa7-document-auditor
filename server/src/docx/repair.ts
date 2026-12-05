@@ -1,6 +1,6 @@
 import type { DocxPackage } from "./package.js";
-import type { ParagraphModel } from "./model.js";
-import { NS, childrenW, createW, getAttrW, type XDocument, type XElement } from "./xml.js";
+import type { DocumentModel, ParagraphModel } from "./model.js";
+import { NS, childW, childrenW, createW, descendantsW, getAttrW, paragraphText, removeChildW, type XDocument, type XElement } from "./xml.js";
 
 /**
  * Structural document-repair helpers. Unlike docx/edit.ts (which changes
@@ -55,6 +55,98 @@ function textOfNode(node: XElement): string {
 function isPlainLineBreak(br: XElement): boolean {
   const type = getAttrW(br, "type");
   return type == null || type === "textWrapping";
+}
+
+/**
+ * Recover prose paragraphs pasted as one Word paragraph with Shift+Enter
+ * breaks. Leave short blocks (e.g. addresses and verse), lists, exhibits,
+ * fields and tracked changes alone. Convert only clear prose boundaries.
+ */
+export function restoreSoftBreakParagraphs(model: DocumentModel): number {
+  let repaired = 0;
+  for (const p of model.paragraphs) {
+    if (p.el.parentNode !== model.body || p.hasNumbering || p.hasSectPr || p.hasDrawing ||
+        p.hasPageBreakAfterInRuns || (p.props.leftIndent ?? 0) !== 0) continue;
+    if (REFERENCES_HEADINGS.test(p.text.trim())) break;
+    const content = Array.from(p.el.childNodes).filter((n): n is XElement => n.nodeType === 1);
+    if (content.some((n) => n.namespaceURI !== NS.w ||
+      !["pPr", "r", "hyperlink"].includes(n.localName ?? ""))) continue;
+    const runs = content.filter((n) => n.localName === "r");
+    if (runs.some((run) => Array.from(run.childNodes).some((n) => n.nodeType === 1 &&
+      ((n as XElement).namespaceURI !== NS.w ||
+        !["rPr", "t", "tab", "br", "lastRenderedPageBreak"].includes((n as XElement).localName ?? ""))))) continue;
+    if (content.some((n) => n.localName === "hyperlink" && descendantsW(n, "br").length > 0)) continue;
+    const breaks = runs.flatMap((run) => childrenW(run, "br"));
+    if (breaks.length === 0 || breaks.some((br) => !isPlainLineBreak(br) || getAttrW(br, "clear"))) continue;
+
+    const lines: string[] = [""];
+    for (const n of content) {
+      if (n.localName === "hyperlink") {
+        lines[lines.length - 1] += paragraphText(n);
+      } else if (n.localName === "r") {
+        for (const c of Array.from(n.childNodes)) {
+          if (c.nodeType !== 1) continue;
+          switch ((c as XElement).localName) {
+            case "br": lines.push(""); break;
+            case "t": lines[lines.length - 1] += c.textContent ?? ""; break;
+            case "tab": lines[lines.length - 1] += " "; break;
+          }
+        }
+      }
+    }
+
+    const trimmed = lines.map((line) => line.trim());
+    const prose = trimmed.map((line) => line.split(/\s+/).length >= 35);
+    if (prose.filter(Boolean).length < 2) continue;
+    const boundaries = new Set(breaks.filter((_, i) => {
+      const before = trimmed[i]!;
+      const after = trimmed[i + 1]!;
+      if (!/^[“‘"']?\p{Lu}/u.test(after)) return false;
+      const sentenceEnd = /[.!?][”’"')\]]*$/.test(before);
+      return (prose[i] && sentenceEnd) ||
+        (prose[i + 1] && before.length > 0 && before.split(/\s+/).length <= 14 && !/[,;:]$/.test(before));
+    }));
+    if (boundaries.size === 0) continue;
+
+    // Remove leading/trailing manual blank lines only on repaired blocks.
+    const firstLine = trimmed.findIndex(Boolean);
+    let lastLine = trimmed.length - 1;
+    while (!trimmed[lastLine]) lastLine--;
+    const drop = new Set(breaks.filter((_, i) => i < firstLine || i >= lastLine));
+    const props = childW(p.el, "pPr");
+    let target = p.el;
+    for (const run of content) {
+      if (run.localName === "pPr") continue;
+      if (target !== p.el) target.appendChild(run);
+      const runBreaks = childrenW(run, "br").filter((br) => boundaries.has(br) || drop.has(br));
+      if (runBreaks.length === 0) continue;
+      let fragment = run;
+      for (const br of runBreaks) {
+        if (drop.has(br)) {
+          fragment.removeChild(br);
+          continue;
+        }
+        const paragraph = createW(model.documentXml, "p");
+        if (props) {
+          const inherited = props.cloneNode(true) as XElement;
+          removeChildW(inherited, "pageBreakBefore");
+          paragraph.appendChild(inherited);
+        }
+        const tail = fragment.cloneNode(false) as XElement;
+        const runProps = childW(fragment, "rPr");
+        if (runProps) tail.appendChild(runProps.cloneNode(true));
+        while (br.nextSibling) tail.appendChild(br.nextSibling);
+        fragment.removeChild(br);
+        paragraph.appendChild(tail);
+        model.body.insertBefore(paragraph, target.nextSibling);
+        fragment = tail;
+        target = paragraph;
+      }
+    }
+    repaired++;
+  }
+  if (repaired) model.pkg.markDirty("word/document.xml");
+  return repaired;
 }
 
 export interface DetectedEmbeddedHeading {

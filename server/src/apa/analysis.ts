@@ -13,6 +13,7 @@ import {
 } from "./references/matcher.js";
 import {
   classifyHeadings,
+  classifyParagraph,
   normalizeStyleLevels,
   inferAdjacentHeadingLevels,
   type ClassifiedHeading,
@@ -237,16 +238,21 @@ export function analyzeDocument(model: DocumentModel, annotatedMode = false): Do
   for (let i = abstractScanStart; i < Math.min(paras.length, abstractScanStart + 8); i++) {
     const p = paras[i]!;
     if (p.isEmpty) continue;
+    // Some Word documents repeat the paper title immediately above Abstract.
+    const next = paras.slice(i + 1).find((q) => !q.isEmpty);
+    if (p.text.trim() === detectedMetadata.title && next && /^abstract$/i.test(next.text.trim())) continue;
     if (/^abstract$/i.test(p.text.trim())) {
       abstractHeadingIndex = i;
       for (let j = i + 1; j < paras.length; j++) {
         const q = paras[j]!;
+        if (q.hasPageBreakAfterInRuns || q.props.pageBreakBefore) break;
         if (q.isEmpty) continue;
         if (/^keywords?\s*:/i.test(q.text.trim())) {
           keywordsParagraphIndex = j;
           break;
         }
-        if (q.hasPageBreakAfterInRuns || q.props.pageBreakBefore) break;
+        if (REFERENCES_HEADINGS.test(q.text.trim()) ||
+          (abstractBodyIndexes.length > 0 && classifyParagraph(q, paras, j))) break;
         if (abstractBodyIndexes.length >= 3) break;
         abstractBodyIndexes.push(j);
       }

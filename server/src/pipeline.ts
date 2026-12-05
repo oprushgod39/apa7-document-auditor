@@ -11,7 +11,7 @@ import {
   setParagraphStyle,
   removeParagraphStyle,
 } from "./docx/edit.js";
-import { splitParagraphAtEmbeddedHeading } from "./docx/repair.js";
+import { restoreSoftBreakParagraphs, splitParagraphAtEmbeddedHeading } from "./docx/repair.js";
 import { replaceParagraphText } from "./docx/text.js";
 import { insertDraftCitations, clearConfirmedDrafts } from "./apa/citations/drafts.js";
 import { runEngine, allRules } from "./apa/engine.js";
@@ -219,6 +219,43 @@ export async function repairEmbeddedReferencesHeadingIfNeeded(
   return { model: newModel, analysis: newAnalysis, change };
 }
 
+/** Normalize pasted paragraphs before assigning paragraph indexes to rules and UI controls. */
+export async function prepareFormatterStructure(
+  model: DocumentModel,
+  annotatedMode = false
+): Promise<{ model: DocumentModel; analysis: DocumentAnalysis; beforeFp: ContentFingerprint; changes: Change[] }> {
+  const original = contentFingerprint(model);
+  const restored = restoreSoftBreakParagraphs(model);
+  const changes: Change[] = [];
+  if (restored > 0) {
+    model = await buildDocumentModel(model.pkg);
+    const normalized = contentFingerprint(model);
+    const normalizeWhitespace = (text: string) => text.replace(/\s+/g, " ").trim();
+    // Check ordered text including punctuation before taking the new
+    // paragraph-level baseline. A split may only change whitespace.
+    if (normalizeWhitespace(original.text) !== normalizeWhitespace(normalized.text)) {
+      throw new AppError("PROCESSING_FAILED", "Could not restore the document’s paragraph breaks without changing its text.", 500);
+    }
+    assertContentPreserved({ ...original, paragraphs: normalized.paragraphs }, normalized, []);
+    changes.push({
+      id: randomUUID(),
+      ruleId: "APA-PARA-001",
+      category: "paragraph",
+      location: { description: "Pasted body paragraphs" },
+      before: `Manual line breaks within ${restored} Word paragraph(s)`,
+      after: "Separate Word paragraphs at detected prose boundaries",
+      reason: "Separate paragraphs can each receive their own first-line indent.",
+      confidence: 0.9,
+      stage: "format",
+      timestamp: new Date().toISOString(),
+    });
+  }
+  const beforeFp = restored ? contentFingerprint(model) : original;
+  const repaired = await repairEmbeddedReferencesHeadingIfNeeded(model.pkg, model, analyzeDocument(model, annotatedMode));
+  if (repaired.change) changes.push(repaired.change);
+  return { model: repaired.model, analysis: repaired.analysis, beforeFp, changes };
+}
+
 /** Full processing pipeline for a session. Never mutates the original file. */
 export async function processSession(session: Session): Promise<void> {
   const started = Date.now();
@@ -239,16 +276,15 @@ export async function processSession(session: Session): Promise<void> {
     const fix = mode !== "check";
 
     await stage(session, "structure", "running");
-    // Fingerprint the document exactly as uploaded, before any repair or
-    // rule mutates it — assertContentPreserved compares against this.
-    const beforeFp = contentFingerprint(model);
+    let beforeFp = contentFingerprint(model);
     let analysis = analyzeDocument(model, session.settings.annotatedBibliography);
     const preChanges: Change[] = [];
     if (fix) {
-      const repaired = await repairEmbeddedReferencesHeadingIfNeeded(pkg, model, analysis);
-      model = repaired.model;
-      analysis = repaired.analysis;
-      if (repaired.change) preChanges.push(repaired.change);
+      const prepared = await prepareFormatterStructure(model, session.settings.annotatedBibliography);
+      model = prepared.model;
+      analysis = prepared.analysis;
+      beforeFp = prepared.beforeFp;
+      preChanges.push(...prepared.changes);
     }
     // User choices take precedence over inferred heading levels before the
     // heading and paragraph rules run, so all five styles are applied fully.
