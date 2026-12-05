@@ -54,6 +54,31 @@ describe("golden document formatting", () => {
     expect(result.paragraphs.find((p) => p.text.startsWith("Smith")).props.hangingIndent).toBe(720);
   });
 
+  it("restores shorter paragraphs, blank separators, and figure lines in copied Word content with proofing marks", async () => {
+    const short = "The research considered three different countries and asked how managers in each country made decisions when their teams faced competing priorities.";
+    const long = "The second phase of the study examined how team members understood decisions across the three countries, considering the conditions under which managers chose to delegate authority or consult others.";
+    const pkg = await DocxPackage.load(await buildDocx({ paragraphs: [
+      { text: "Leadership Across Countries", bold: true, align: "center" },
+      { rawXml: `<w:p><w:proofErr w:type="spellStart"/><w:r><w:t>${short}</w:t><w:cr/><w:br/><w:t>${long}</w:t><w:br/><w:t>Figure 1</w:t><w:br/><w:t>Leadership Comparison</w:t></w:r><w:proofErr w:type="spellEnd"/></w:p>` },
+      { image: true },
+      { rawXml: `<w:p><w:r><w:t>Note. Prepared for the study</w:t><w:br/><w:t>Research Implications</w:t><w:br/><w:t>${long}</w:t><w:br/><w:t>${short}</w:t></w:r></w:p>` },
+      { text: "References", pageBreakBefore: true },
+      { text: "Smith, A. (2021). Sample reference. Sample Journal, 5, 1–8." },
+    ] }));
+    const prepared = await prepareFormatterStructure(await buildDocumentModel(pkg));
+    const run = await runEngine(prepared.model, { ...defaultSettings(), fixCitationMechanics: false }, {
+      fix: true, analysis: prepared.analysis,
+    });
+    const result = await buildDocumentModel(await DocxPackage.load(await pkg.save()));
+    assertContentPreserved(prepared.beforeFp, contentFingerprint(result), [...prepared.changes, ...run.changes]);
+    expect(result.paragraphs.filter((p) => p.text === short || p.text === long)
+      .map((p) => p.props.firstLineIndent)).toEqual([720, 720, 720, 720]);
+    expect(result.paragraphs.find((p) => p.text === "Figure 1")?.runProps.bold).toBe(true);
+    expect(result.paragraphs.find((p) => p.text === "Leadership Comparison")?.runProps.italic).toBe(true);
+    expect(result.paragraphs.find((p) => p.text.startsWith("Note."))?.text).toBe("Note. Prepared for the study");
+    expect(result.imageCount).toBe(1);
+  });
+
   it("handles a generated body title and mixed-alignment headings using the same Word style", async () => {
     const spec = malformedStudentPaper();
     spec.paragraphs.splice(6, 4,

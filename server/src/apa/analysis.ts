@@ -172,7 +172,8 @@ export function analyzeDocument(model: DocumentModel, annotatedMode = false): Do
   const firstBreak = findFirstPageBreak(model);
   let titlePageEnd = 0;
   let hasTitlePage = false;
-  if (firstBreak != null && firstBreak <= 30) {
+  if (firstBreak != null && firstBreak <= 30 &&
+    !REFERENCES_HEADINGS.test(paras.slice(firstBreak).find((p) => !p.isEmpty)?.text.trim() ?? "")) {
     const chunk = paras.slice(0, firstBreak).filter((p) => !p.isEmpty);
     // A title page is a handful of short lines with no long prose.
     const longProse = chunk.filter((p) => p.text.trim().split(/\s+/).length > 30);

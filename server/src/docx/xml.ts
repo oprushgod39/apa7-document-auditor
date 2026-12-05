@@ -146,7 +146,7 @@ export function paragraphText(p: XElement): string {
           out += e.textContent ?? "";
           continue;
         }
-        if (e.localName === "tab" || e.localName === "br") {
+        if (e.localName === "tab" || e.localName === "br" || e.localName === "cr") {
           out += " ";
           continue;
         }

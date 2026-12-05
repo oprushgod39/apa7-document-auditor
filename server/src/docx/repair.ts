@@ -57,6 +57,10 @@ function isPlainLineBreak(br: XElement): boolean {
   return type == null || type === "textWrapping";
 }
 
+const DISPLAY_LABEL = /^(?:table|figure)\s+\d+\.?$/i;
+const SECTION_LABEL = /^(?:(?:abstract|introduction|conclusions?|background|methods?|results|discussion)$|keywords?\s*:)/i;
+const SENTENCE_END = /[.!?][”’"')\]]*$/;
+
 /**
  * Recover prose paragraphs pasted as one Word paragraph with Shift+Enter
  * breaks. Leave short blocks (e.g. addresses and verse), lists, exhibits,
@@ -70,55 +74,90 @@ export function restoreSoftBreakParagraphs(model: DocumentModel): number {
     if (REFERENCES_HEADINGS.test(p.text.trim())) break;
     const content = Array.from(p.el.childNodes).filter((n): n is XElement => n.nodeType === 1);
     if (content.some((n) => n.namespaceURI !== NS.w ||
-      !["pPr", "r", "hyperlink"].includes(n.localName ?? ""))) continue;
+      !["pPr", "r", "hyperlink", "proofErr"].includes(n.localName ?? ""))) continue;
     const runs = content.filter((n) => n.localName === "r");
     if (runs.some((run) => Array.from(run.childNodes).some((n) => n.nodeType === 1 &&
       ((n as XElement).namespaceURI !== NS.w ||
-        !["rPr", "t", "tab", "br", "lastRenderedPageBreak"].includes((n as XElement).localName ?? ""))))) continue;
-    if (content.some((n) => n.localName === "hyperlink" && descendantsW(n, "br").length > 0)) continue;
-    const breaks = runs.flatMap((run) => childrenW(run, "br"));
-    if (breaks.length === 0 || breaks.some((br) => !isPlainLineBreak(br) || getAttrW(br, "clear"))) continue;
+        !["rPr", "t", "tab", "br", "cr", "lastRenderedPageBreak"].includes((n as XElement).localName ?? ""))))) continue;
+    if (content.some((n) => n.localName === "hyperlink" &&
+      (descendantsW(n, "br").length > 0 || descendantsW(n, "cr").length > 0))) continue;
 
     const lines: string[] = [""];
+    const breaks: XElement[] = [];
     for (const n of content) {
       if (n.localName === "hyperlink") {
         lines[lines.length - 1] += paragraphText(n);
       } else if (n.localName === "r") {
         for (const c of Array.from(n.childNodes)) {
           if (c.nodeType !== 1) continue;
-          switch ((c as XElement).localName) {
-            case "br": lines.push(""); break;
+          const el = c as XElement;
+          switch (el.localName) {
+            case "br":
+            case "cr":
+              lines.push("");
+              breaks.push(el);
+              break;
             case "t": lines[lines.length - 1] += c.textContent ?? ""; break;
             case "tab": lines[lines.length - 1] += " "; break;
           }
         }
       }
     }
+    if (breaks.length === 0 || breaks.some((br) => !isPlainLineBreak(br) || getAttrW(br, "clear"))) continue;
 
     const trimmed = lines.map((line) => line.trim());
-    const prose = trimmed.map((line) => line.split(/\s+/).length >= 35);
-    if (prose.filter(Boolean).length < 2) continue;
-    const boundaries = new Set(breaks.filter((_, i) => {
+    const nonBlank = trimmed.flatMap((line, i) => line ? [i] : []);
+    const words = trimmed.map((line) => line.split(/\s+/).length);
+    const sentence = words.map((count, i) => count >= 8 && SENTENCE_END.test(trimmed[i]!));
+    const prose = words.map((count, i) => count >= 16 && sentence[i]);
+    // Establish that the block contains multiple prose paragraphs before
+    // treating individual breaks as paragraph separators. Longer passages
+    // are useful evidence, but a run of short sentences can be prose too.
+    const proseLines = nonBlank.filter((i) => prose[i]);
+    if (proseLines.length < 2 || !proseLines.some((i) => words[i]! >= 24)) continue;
+
+    const boundaries = new Set<XElement>();
+    const firstLine = nonBlank[0]!;
+    const lastLine = nonBlank.at(-1)!;
+    const drop = new Set(breaks.filter((_, i) => i < firstLine || i >= lastLine));
+    const headingLike = (i: number) => {
+      const line = trimmed[i]!;
+      return SECTION_LABEL.test(line) ||
+        (words[i]! <= 16 && /^[\p{Lu}\p{N}\[]/u.test(line) && !/[.,;:]$/.test(line));
+    };
+    for (let n = 1; n < nonBlank.length; n++) {
+      const i = nonBlank[n - 1]!;
+      const j = nonBlank[n]!;
       const before = trimmed[i]!;
-      const after = trimmed[i + 1]!;
-      if (!/^[“‘"']?\p{Lu}/u.test(after)) return false;
-      const sentenceEnd = /[.!?][”’"')\]]*$/.test(before);
-      return (prose[i] && sentenceEnd) ||
-        (prose[i + 1] && before.length > 0 && before.split(/\s+/).length <= 14 && !/[,;:]$/.test(before));
-    }));
+      const after = trimmed[j]!;
+      const start = /^[\s“‘"'(]*[\p{Lu}\p{N}]/u.test(after);
+      const previousIsCaption = DISPLAY_LABEL.test(before);
+      const captionOrNote = DISPLAY_LABEL.test(after) || /^Note\.\s/i.test(after);
+      const startsParagraph = start && sentence[j] &&
+        (prose[i] || SENTENCE_END.test(before) || headingLike(i) || j > i + 1);
+      const startsHeading = headingLike(j) && !SENTENCE_END.test(after) &&
+        (sentence[i] || /^Note\.\s/i.test(before)) && sentence[nonBlank[n + 1] ?? -1];
+      if (!startsParagraph && !startsHeading && !previousIsCaption && !captionOrNote) continue;
+      boundaries.add(breaks[i]!);
+      for (let blank = i + 1; blank < j; blank++) drop.add(breaks[blank]!);
+    }
     if (boundaries.size === 0) continue;
 
-    // Remove leading/trailing manual blank lines only on repaired blocks.
-    const firstLine = trimmed.findIndex(Boolean);
-    let lastLine = trimmed.length - 1;
-    while (!trimmed[lastLine]) lastLine--;
-    const drop = new Set(breaks.filter((_, i) => i < firstLine || i >= lastLine));
     const props = childW(p.el, "pPr");
     let target = p.el;
     for (const run of content) {
       if (run.localName === "pPr") continue;
+      // Spelling and grammar marks are cached ranges that Word regenerates.
+      // A range spanning a newly created paragraph would be stale.
+      if (run.localName === "proofErr") {
+        p.el.removeChild(run);
+        continue;
+      }
       if (target !== p.el) target.appendChild(run);
-      const runBreaks = childrenW(run, "br").filter((br) => boundaries.has(br) || drop.has(br));
+      const runBreaks = Array.from(run.childNodes).filter(
+        (node): node is XElement => node.nodeType === 1 &&
+          (boundaries.has(node as XElement) || drop.has(node as XElement))
+      );
       if (runBreaks.length === 0) continue;
       let fragment = run;
       for (const br of runBreaks) {
